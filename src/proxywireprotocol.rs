@@ -670,7 +670,7 @@ impl CounterSnapshot {
         self.ctype.set(&other.ctype)
     }
 
-    fn delta(&mut self, other: &CounterSnapshot) -> Result<(), ProxyErr> {
+    pub(crate) fn delta(&mut self, other: &CounterSnapshot) -> Result<(), ProxyErr> {
         self.ctype.delta(&other.ctype)
     }
 
@@ -783,7 +783,16 @@ impl JobProfile {
             if let Some(existing) = map.get_mut(&cnt.name) {
                 existing.delta(cnt)?;
             } else {
-                map.insert(cnt.name.to_string(), cnt.clone());
+                /* Profiles leave out counters without data, so a counter
+                 * missing now dropped to zero (e.g. job_mpi_ranks after the
+                 * job's last rank on that node left): the delta is minus
+                 * the previous value, not the previous value again */
+                let mut gone = CounterSnapshot {
+                    ctype: cnt.ctype.zeroed(),
+                    ..cnt.clone()
+                };
+                gone.delta(cnt)?;
+                map.insert(cnt.name.to_string(), gone);
             }
         }
 

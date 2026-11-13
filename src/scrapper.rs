@@ -21,6 +21,8 @@ enum ScraperType {
     Prometheus,
     SystemMetrics {
         sys: Box<SystemMetrics>,
+        /// Local per-job rank count last added to each job's job_mpi_ranks
+        emitted_ranks: HashMap<String, f64>,
     },
     Trace {
         exporter: Arc<Exporter>,
@@ -75,6 +77,7 @@ impl ProxyScraper {
                 target_url.to_string(),
                 ScraperType::SystemMetrics {
                     sys: Box::new(SystemMetrics::new()),
+                    emitted_ranks: HashMap::new(),
                 },
             ));
         }
@@ -207,6 +210,19 @@ impl ProxyScraper {
                     /* Key has been dropped save name in list for notify */
                     deleted.push(v.desc.clone());
                     if let Some(factory) = &self.factory {
+                        /* job_mpi_ranks is a current count, not a running
+                         * total: the job is gone from the child's whole
+                         * subtree, so take back what it last added here */
+                        if let (Some(c), Some(e)) =
+                            (v.get("job_mpi_ranks"), factory.resolve_by_id(k))
+                        {
+                            let mut gone = CounterSnapshot {
+                                ctype: c.ctype.zeroed(),
+                                ..c.clone()
+                            };
+                            gone.delta(&c)?;
+                            e.accumulate(&gone, true)?;
+                        }
                         factory.relax_job(&v.desc)?;
                     } else {
                         unreachable!("Proxy scrapes should have a factory");
@@ -343,8 +359,8 @@ impl ProxyScraper {
     }
 
     fn scrape_system_metrics(&mut self) -> Result<(), Box<dyn Error>> {
-        let sys = match &mut self.ttype {
-            ScraperType::SystemMetrics { sys } => sys,
+        let (sys, emitted_ranks) = match &mut self.ttype {
+            ScraperType::SystemMetrics { sys, emitted_ranks } => (sys, emitted_ranks),
             _ => {
                 unreachable!();
             }
@@ -384,21 +400,32 @@ impl ProxyScraper {
         if let Ok(locals) = factory.get_local_job_exporters_with_ids() {
             let job_ranks = factory.job_mpi_ranks.lock().unwrap().clone();
 
+            /* Forget jobs whose local exporter is gone: a later exporter
+             * for the same id starts from zero again */
+            emitted_ranks.retain(|jobid, _| locals.iter().any(|(id, _)| id == jobid));
+
             for (jobid, e) in locals.iter() {
-                /* Per-job rank count as a Counter: SET locally every scrape,
-                 * SUMMED across nodes when an aggregating proxy merges the
-                 * job profiles — so a malleable job growing or shrinking its
-                 * ranks at runtime shows the change in its own trace */
+                /* Per-job rank count as a Counter, SUMMED across nodes when an
+                 * aggregating proxy merges the job profiles — so a malleable
+                 * job growing or shrinking its ranks at runtime shows the
+                 * change in its own trace. Add only the change of the local
+                 * count: a proxy with both local ranks and child proxies
+                 * running the job also merges the children's counts into this
+                 * counter, and setting it would overwrite them. */
                 let n = *job_ranks.get(jobid).unwrap_or(&0) as f64;
+                let last = emitted_ranks.insert(jobid.clone(), n).unwrap_or(0.0);
                 let m = CounterSnapshot::new(
                     "job_mpi_ranks".to_string(),
                     &[],
                     "Current number of MPI ranks of this job (per node; summed across nodes on aggregating proxies)".to_string(),
-                    CounterType::Counter { ts: unix_ts_us(), value: n },
+                    CounterType::Counter { ts: unix_ts_us(), value: n - last },
                 );
-                e.push(&m)?;
-                /* set (not accumulate): the value is the current count */
-                e.set(m)?;
+                /* Declare with a ZERO value, then add the delta */
+                e.push(&CounterSnapshot {
+                    ctype: m.ctype.zeroed(),
+                    ..m.clone()
+                })?;
+                e.accumulate(&m, true)?;
                 target_exporters.push(e.clone());
             }
 
