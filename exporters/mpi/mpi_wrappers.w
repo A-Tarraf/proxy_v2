@@ -238,14 +238,18 @@ static inline void __ensure_size_counter_is_available(char * func_name,
   }
 }
 
-#define CALL_START(hits_counter)   metric_proxy_counter_inc(__counters[ hits_counter ], 1); \
-                          metric_proxy_counter_inc(__counters[TAU_MPI_HITS], 1);\
+/* hits, time and size are all accounted when the call returns, so in any sample
+ * the hits delta is the number of calls whose time/size that sample holds (the
+ * proxy's dewrapped bandwidth divides by it). */
+#define CALL_START(hits_counter)   int hits_id = hits_counter; \
                           ticks time_at_start = getticks();
 
 #define CALL_END(time_counter)   ticks time_at_end = getticks(); \
                         double duration = (double)(time_at_end - time_at_start)/get_ticks_per_second(); \
                         metric_proxy_counter_inc(__counters[time_counter], duration);\
-                        metric_proxy_counter_inc(__counters[TAU_MPI_TIME], duration);
+                        metric_proxy_counter_inc(__counters[TAU_MPI_TIME], duration);\
+                        metric_proxy_counter_inc(__counters[hits_id], 1);\
+                        metric_proxy_counter_inc(__counters[TAU_MPI_HITS], 1);
 
 
 #define CALL_SIZE(func, s, sin, sout) if(_size != 0) \

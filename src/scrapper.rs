@@ -429,8 +429,16 @@ impl ProxyScraper {
                 target_exporters.push(e.clone());
             }
 
-            for e in target_exporters {
+            /* MAIN and NODE get every node metric. Job traces get only the
+             * unlabelled totals (CPU total, load, memory, ranks): the
+             * per-core, per-sensor, per-disk and per-NIC series are ~90 % of
+             * a job trace sample, say nothing about the job, and are summed
+             * across nodes when aggregated */
+            for (i, e) in target_exporters.iter().enumerate() {
                 for m in metrics.iter() {
+                    if i >= 2 && m.name.contains('{') {
+                        continue;
+                    }
                     e.push(m)?;
                     e.accumulate(m, false)?;
                 }

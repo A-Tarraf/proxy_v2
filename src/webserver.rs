@@ -568,9 +568,13 @@ impl Web {
         /* Record the manual join in the pivot bookkeeping so later
          * /pivot placements and duplicate /join calls see it */
         let mut clients = self.known_client.lock().unwrap_or_else(|e| e.into_inner());
-        let mut nc = ClientPivot::new(to.clone());
-        nc.set_depth(1);
-        clients.push(nc);
+        /* A proxy that /pivot placed under us already has an entry: a second
+         * one never fills up, so every later placement would pick it */
+        if !clients.iter().any(|c| &c.url == to) {
+            let mut nc = ClientPivot::new(to.clone());
+            nc.set_depth(1);
+            clients.push(nc);
+        }
 
         Ok(format!("Added {} for scraping", to))
     }

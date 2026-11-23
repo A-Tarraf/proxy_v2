@@ -67,7 +67,7 @@ struct Args {
     #[arg(short, long)]
     root_proxy: Option<String>,
 
-    /// Maximum trace size to maintain in the file-system in MB (default 32MB)
+    /// Maximum trace size to maintain in the file-system in MB (default 256MB); above it, pairs of samples merge and the sampling period doubles
     #[arg(short, long)]
     max_trace_size: Option<f64>,
 
@@ -142,8 +142,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let max_trace_size = if let Some(max_size) = args.max_trace_size {
         max_size * 1024.0 * 1024.0
     } else {
-        // Default is 32 Mb
-        1024.0 * 1024.0 * 32.0
+        // Default is 256 MB: 32 MB folded a 20 ms trace within seconds
+        1024.0 * 1024.0 * 256.0
     };
 
     log::info!(

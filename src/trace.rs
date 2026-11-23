@@ -42,10 +42,18 @@ pub(crate) const DEWRAP_SEGMENT: &str = "___bandwidth_dewrap___";
 /// (Δtime divided by the concurrent ranks) so the start point is right and the
 /// value is the aggregate bytes/s during the burst. Derived on demand — the
 /// stored trace is never rewritten.
+///
+/// The divisor is min(ranks, calls completed in the sample) when the call
+/// count (`___hits___`) is given: if only some ranks finish in a sample, Δtime
+/// holds only their in-call time, and dividing by every rank of the job would
+/// shrink the span (one slow rank's 4 s call spread over 1 s with 4 ranks).
+/// Synchronous ranks (Δhits = ranks) and ranks issuing several calls per
+/// sample (Δhits > ranks) keep the plain rank divisor.
 pub(crate) fn dewrap_bandwidth(
     size: &[(f64, f64)],
     time: &[(f64, f64)],
     ranks: Option<&[(f64, f64)]>,
+    hits: Option<&[(f64, f64)]>,
 ) -> Vec<(f64, f64)> {
     if size.len() < 2 {
         return size.iter().map(|(t, _)| (*t, 0.0)).collect();
@@ -76,11 +84,18 @@ pub(crate) fn dewrap_bandwidth(
             (Some(cur), Some(prev)) => cur - prev,
             _ => 0.0,
         };
-        let n = ranks
+        let mut n = ranks
             .and_then(|r| value_at(r, ts))
             .unwrap_or(1.0)
             .round()
             .max(1.0);
+        if let Some(h) = hits {
+            /* Before its first point the call counter was 0 */
+            let calls = value_at(h, ts).unwrap_or(0.0) - value_at(h, prev_ts).unwrap_or(0.0);
+            if calls >= 1.0 {
+                n = n.min(calls.round());
+            }
+        }
         let start = (ts - dt / n).max(ts0);
         let span = ts - start;
         if dt <= 1e-9 || span <= 1e-9 {
@@ -313,7 +328,10 @@ impl TraceFrame {
                     ts: tsb,
                     counters: countersb,
                 } => Ok(TraceFrame::Counters {
-                    ts: (*tsb + ts) / 2.0,
+                    /* Counters keep the later value, so the merged sample
+                     * belongs to the later time; the mean would move every
+                     * counter half a period early */
+                    ts: *tsb,
                     counters: TraceFrame::mergecounters(counters, countersb),
                 }),
                 _ => unreachable!("This function must take a counter"),
@@ -642,7 +660,8 @@ impl TraceState {
                     let sa = chunk[0].clone();
                     sa.sum(&chunk[1]).ok()
                 } else {
-                    None
+                    /* Keep an odd last sample: it holds the newest values */
+                    Some(chunk[0].clone())
                 }
             })
             .collect();
@@ -1180,7 +1199,13 @@ impl TraceView {
                 .or_else(|_| self.read(jobid, Some("proxy_mpi_ranks".to_string())))
                 .ok()
                 .map(|r| TraceView::to_time_serie(&r.time_serie));
-            return Ok(dewrap_bandwidth(&size, &time, ranks.as_deref()));
+            /* Call count: narrows the divisor to the ranks that completed
+             * calls in each sample (absent for counters without hits) */
+            let hits = self
+                .read(jobid, Some(filter.replace(DEWRAP_SEGMENT, "___hits___")))
+                .ok()
+                .map(|r| TraceView::to_time_serie(&r.time_serie));
+            return Ok(dewrap_bandwidth(&size, &time, ranks.as_deref(), hits.as_deref()));
         }
         let trace = self.read(jobid, Some(filter))?;
         let ret = TraceView::to_time_serie(&trace.time_serie);
@@ -1494,5 +1519,64 @@ mod tests {
             result.is_ok(),
             "valid trace file must yield Ok offset: {result:?}"
         );
+    }
+
+    // ── dewrap_bandwidth ─────────────────────────────────────────────────────
+
+    /// Start of the reconstructed burst (first point with a non-zero rate)
+    /// and its integral (bytes).
+    fn burst(out: &[(f64, f64)]) -> (f64, f64) {
+        let start = out.iter().find(|p| p.1 > 0.0).expect("burst").0;
+        let bytes = out.windows(2).map(|w| w[0].1 * (w[1].0 - w[0].0)).sum();
+        (start, bytes)
+    }
+
+    /// 1 s samples; 4 ranks; between t=10 and t=11 calls complete whose
+    /// summed in-call time is `dt` and count is `calls`.
+    fn sample(dt: f64, calls: f64) -> (Vec<(f64, f64)>, Vec<(f64, f64)>, Vec<(f64, f64)>) {
+        let ts: Vec<f64> = (0..=12).map(|t| t as f64).collect();
+        let at = |v: f64| ts.iter().map(|&t| (t, if t >= 11.0 { v } else { 0.0 })).collect();
+        (at(400.0), at(dt), at(calls))
+    }
+
+    #[test]
+    fn fold_keeps_the_later_sample_time_and_value() {
+        let frame = |ts: f64, v: f64| TraceFrame::Counters {
+            ts,
+            counters: vec![TraceCounter { id: 0, value: CounterType::Counter { ts: 0, value: v } }],
+        };
+        match frame(1.0, 10.0).sum(&frame(2.0, 30.0)).unwrap() {
+            TraceFrame::Counters { ts, counters } => {
+                assert_eq!(ts, 2.0);
+                assert!(matches!(counters[0].value, CounterType::Counter { value, .. } if value == 30.0));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn dewrap_one_slow_rank_spans_its_own_call() {
+        /* Only 1 of 4 ranks completes, after a 4 s call */
+        let (size, time, hits) = sample(4.0, 1.0);
+        let ranks: Vec<(f64, f64)> = (0..=12).map(|t| (t as f64, 4.0)).collect();
+        let (start_n, bytes_n) = burst(&dewrap_bandwidth(&size, &time, Some(&ranks), None));
+        let (start_h, bytes_h) =
+            burst(&dewrap_bandwidth(&size, &time, Some(&ranks), Some(&hits)));
+        assert_eq!(start_n, 10.0, "rank divisor alone spreads 4 s / 4 = 1 s");
+        assert_eq!(start_h, 7.0, "with the call count the span is the call's 4 s");
+        assert!((bytes_n - 400.0).abs() < 1e-9 && (bytes_h - 400.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dewrap_hits_keep_rank_divisor_for_sync_and_multi_call_ranks() {
+        let ranks: Vec<(f64, f64)> = (0..=12).map(|t| (t as f64, 4.0)).collect();
+        /* 4 synchronous 2 s calls, and 4 ranks x 9 calls of 2 s in total */
+        for calls in [4.0, 36.0] {
+            let (size, time, hits) = sample(8.0, calls);
+            let plain = dewrap_bandwidth(&size, &time, Some(&ranks), None);
+            let with = dewrap_bandwidth(&size, &time, Some(&ranks), Some(&hits));
+            assert_eq!(plain, with, "calls={calls}");
+            assert_eq!(burst(&with).0, 9.0);
+        }
     }
 }
