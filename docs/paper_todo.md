@@ -181,6 +181,12 @@ duration, per burst, binned by rho = call / effective sample period.
   (no per-core/sensor/disk/NIC series): laptop job trace 12.4 -> 2.6 KB/sample (run g1123).
   MN5 install/bin/proxy_v2 (prev proxy_v2.treefix). Checks: o1123_n16 overhead (job 49348421),
   g1123_n16 E1 1 GB (49348422).
+  o1123_n16 result: job trace at 100 ms 16.3 -> 0.97 MB (17x; node/main traces unchanged, ~18 MB
+  per node). Wall within noise: fastest of 5 plain 46.2 s vs 45.8/45.9/46.0 s at 1000/100/20 ms
+  (plain r3/r4 89/98 s, file-system noise). Proxy CPU 0.03/0.18/0.43 cores, RSS <= 542 MB.
+  g1123_n16 result (1 run, 6 bursts, `e1_scaling.py g1123 16`): 2 KB/frame (s1123: 75 KB), 0.9 MB
+  trace; P_eff 176 ms, lag 0.44 s, call 2.97 s; inside deriv/dewrap 0.885/0.942 (s1123 0.371/0.941);
+  EMD/call dewrap 0.70 (s1123 0.20) from a single run: rerun 3 reps before quoting EMD.
 - Paper figures: `/d/proxy_e1_data/scripts/paper_figs.py figs` -> `/d/proxy_e1_data/figs/`
   fig_e1_rho, fig_scaling, fig_overhead, fig_malleable_8_16_8, fig_size (PDF + PNG).
 - B results (all 5 reps): wall overhead within noise at every N (2: +0.2..+0.5 ± 2 %, 4: -1.7..+2.2
