@@ -187,6 +187,43 @@ duration, per burst, binned by rho = call / effective sample period.
   g1123_n16 result (1 run, 6 bursts, `e1_scaling.py g1123 16`): 2 KB/frame (s1123: 75 KB), 0.9 MB
   trace; P_eff 176 ms, lag 0.44 s, call 2.97 s; inside deriv/dewrap 0.885/0.942 (s1123 0.371/0.941);
   EMD/call dewrap 0.70 (s1123 0.20) from a single run: rerun 3 reps before quoting EMD.
+  g1124_n16 (3 reps, final binary): inside deriv/dewrap 0.717/0.964 (s1123 0.371/0.941), but
+  EMD/call dewrap 0.43 (s1123 0.20). Lag-free ideal_dewrap_c is better (0.13 vs 0.17 call), so the
+  loss is in the live pipeline or the run conditions (calls 3.0 s vs 4.1 s, median 2.47 vs mean 2.96:
+  more stragglers). A/B back to back: t1124old_n16 (proxy_v2.treefix, job 49368398) then
+  t1124new_n16 (final, 49368399). e1_mn5.sbatch now takes PROXY_BIN (backup .bak1124).
+  t1124old_n16 (old binary, same day): inside 0.363/0.944, EMD/call dewrap 0.47, lag 0.72 s, call
+  3.40 s. So the EMD rise is the day's run conditions, not the final binary. EMD/call at 16 nodes
+  varies 0.20-0.47 between days; inside windows is stable (0.94-0.96). Quote inside; EMD with range.
+  t1124new_n16 (final binary, right after old): inside 0.752/0.980, EMD/call dewrap 0.28, lag 0.51 s,
+  P_eff 166 ms, 0.9 MB trace. Final binary better on every metric vs old (0.944, 0.47, 0.72 s, 182 ms,
+  23.8 MB): smaller frames make the tree faster.
+- Larger scale (2026-11-24, final binary): A s1124_n32 (gp_debug, 49368668) and s1124_n64
+  (gp_bsccs, 49368667), 3 reps, 1 GB calls; B o1124_n32 (49368669, 5 reps); C 16-32-16 x 3 via
+  e2/c_chain_big.sh (33 nodes incl. nested controller -> QOS=gp_bsccs; run_e2.sh takes QOS, backup
+  run_e2.sh.bak1124). Scripts/results/figs collected in experiment/paper/.
+- B o1124_n32 (5 reps): within noise (fastest plain 51.7 s vs 49.1/47.7/49.6 s; sd 11-25 %), proxy CPU
+  0.04/0.18/0.43 cores, busiest 0.46-0.56, RSS max 993 MB (root node). ovhd_analyze.py skips the usage
+  line cut off when the step is killed. Merged into ovhd/ovhd_all.json.
+- A s1124_n32 (3 reps): r2/r3 inside dewrap 0.88/0.89, lag 1.5/0.7 s; r1 has a 36 s gap in the root
+  trace (bursts 2-4) -> inside 0.57, lag 16 s. Node-trace replay (mn5/stall_s1124_n32): leaf proxies
+  (local 56 ranks only) also have 30-40 s gaps from 17-25 s on, so node proxies stopped sampling.
+  GT calls normal (3.6-3.9 s). No errors logged. Hypothesis: TraceState::push writes every frame
+  synchronously (open/write/stat under state lock) to GPFS, and in r1 the benchmark grows f.dat
+  0.96 -> 1.9 TB (new allocation), stalling the proxies' small trace writes. r2/r3 overwrite.
+  Test: e1_mn5.sbatch IOFILE + NODE_TRACE=shm (backup .bak1124b); s1124g_n32 (GPFS traces, fresh
+  f_g.dat, 49369965) vs s1124m_n32 (/dev/shm traces, fresh f_m.dat, 49369966); s1124b_n32 (3 more
+  reps, overwrite f.dat, 49369922). f_g.dat/f_m.dat (1.9 TB each) to delete after, with OK.
+  Results: s1124b_n32 (overwrite) inside 0.90/0.94/0.71, no long stall (r3: lag 2.5 s). s1124g_n32
+  (fresh file, GPFS traces): r1 0.93; at 11:39:03Z ten parents' 5 s scrapes timed out at once, the
+  children were removed (/remove) and never rejoined -> r2/r3 trace/GT 0.6875 (22 of 32 nodes).
+  s1124m_n32 (shm traces) invalid: bsc98 scratch fileset quota (11 TB, shared by the project) full.
+  A s1124_n64: r1/r2 trace/GT 1.0000, inside 0.787/0.772, lag 2.3/2.2 s, P_eff 468/454 ms, call
+  5.2/4.2 s; r1 16.9 s gap (file growth again); r3 lost (job cancelled on quota). No proxy removed.
+  Cleanup 2026-11-24: deleted f.dat, f_g/f_m.dat, all HACC io/ dirs (ovhd, e2), failed runs
+  c1124_n16_r1, s1124m_n32: fileset 9.26 -> 3.11 TB. C 16-32-16 chain cancelled.
+  Defects to fix: (1) TraceState::push writes each frame synchronously to GPFS in the sampling path;
+  (2) scrapper evicts a child after one 5 s timeout (exporter.rs remove_proxy_scrape), no rejoin.
 - Paper figures: `/d/proxy_e1_data/scripts/paper_figs.py figs` -> `/d/proxy_e1_data/figs/`
   fig_e1_rho, fig_scaling, fig_overhead, fig_malleable_8_16_8, fig_size (PDF + PNG).
 - B results (all 5 reps): wall overhead within noise at every N (2: +0.2..+0.5 ± 2 %, 4: -1.7..+2.2
