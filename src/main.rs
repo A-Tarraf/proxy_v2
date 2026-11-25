@@ -176,7 +176,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         for url in urls.iter() {
             let (url, freq) = parse_period(url, args.sampling_period);
             log::info!("Inserting scrape {} every {} second(s)", url, freq);
-            if let Err(e) = ExporterFactory::add_scrape(factory.clone(), &url, freq) {
+            if let Err(e) = ExporterFactory::add_scrape(factory.clone(), &url, freq, false) {
                 log::error!("Failed add scrape : {}", e);
             }
         }
@@ -297,6 +297,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         let _ = reqwest::blocking::get(&leave_url);
                     }
                 }
+                if !trace::flush_trace_writer(Duration::from_secs(20)) {
+                    log::warn!("Trace writes still pending at exit");
+                }
                 exit(0);
             }
         })
@@ -314,9 +317,35 @@ fn main() -> Result<(), Box<dyn Error>> {
                 exit(1);
             }
 
-            if let Err(e) = ExporterFactory::join(&url, &web_url, period) {
+            if let Err(e) = ExporterFactory::join(&url, &web_url, period, false) {
                 log::error!("Failed to register in root server {}: {}", url, e);
                 exit(1);
+            }
+
+            /* Rejoin watchdog: a parent evicts a child that did not answer
+             * for scrapper::PROXY_EVICT_MS; such a child is no longer scraped
+             * and must join the tree again. join() is idempotent for a proxy
+             * that is still in the tree. */
+            if url.trim_start_matches("http://") != web_url.trim_start_matches("http://") {
+                let rejoin_after = scrapper::PROXY_EVICT_MS + 3 * period.max(1000);
+                factory
+                    .last_parent_scrape
+                    .store(proxy_common::unix_ts(), Ordering::Relaxed);
+                loop {
+                    sleep(Duration::from_secs(5));
+                    let last = factory.last_parent_scrape.load(Ordering::Relaxed);
+                    let idle = proxy_common::unix_ts().saturating_sub(last);
+                    if idle < rejoin_after {
+                        continue;
+                    }
+                    log::warn!("Not scraped by a parent for {} ms, joining the tree again", idle);
+                    match ExporterFactory::join(&url, &web_url, period, true) {
+                        Ok(_) => factory
+                            .last_parent_scrape
+                            .store(proxy_common::unix_ts(), Ordering::Relaxed),
+                        Err(e) => log::error!("Failed to rejoin {}: {}", url, e),
+                    }
+                }
             }
         }
     });

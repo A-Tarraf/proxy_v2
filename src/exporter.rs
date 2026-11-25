@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::sleep;
 use std::time::Duration;
@@ -416,6 +416,9 @@ pub(crate) struct ExporterFactory {
     /// Per-job MPI rank count on this node (jobid → ranks). Follows malleable
     /// jobs adding/removing ranks at runtime; feeds the job_mpi_ranks metric.
     pub job_mpi_ranks: Arc<Mutex<HashMap<String, i64>>>,
+    /// unix_ts() of the last /job request, i.e. of the last scrape by the
+    /// parent proxy; a child that stops being scraped joins the tree again
+    pub last_parent_scrape: Arc<AtomicU64>,
 }
 
 impl ExporterFactory {
@@ -440,6 +443,10 @@ impl ExporterFactory {
                     }
 
                     if let Err(e) = res {
+                        if v.get_url_if_proxy().is_some() && !v.evictable() {
+                            log::warn!("Proxy {} did not answer ({}), keeping it for now", k, e);
+                            continue;
+                        }
                         if let Some(target_url) = v.get_url_if_proxy() {
                             log::error!(
                                 "Failed to scrape proxy {} : {}! Notifying the root server.",
@@ -501,8 +508,12 @@ impl ExporterFactory {
         factory: Arc<ExporterFactory>,
         url: &String,
         period: u64,
+        rejoin: bool,
     ) -> Result<(), Box<dyn Error>> {
-        let new = ProxyScraper::new(url, period, factory.clone())?;
+        let mut new = ProxyScraper::new(url, period, factory.clone())?;
+        if rejoin {
+            new.set_baseline_first();
+        }
         factory
             .scrapes
             .lock()
@@ -549,6 +560,7 @@ impl ExporterFactory {
         root_server: &String,
         my_server_address: &String,
         period: u64,
+        rejoin: bool,
     ) -> Result<(), ProxyErr> {
         let mut pivot_url = root_server.to_string() + "/pivot?from=" + my_server_address;
 
@@ -566,7 +578,8 @@ impl ExporterFactory {
             + "/join?to="
             + my_server_address
             + "&period="
-            + period.to_string().as_str();
+            + period.to_string().as_str()
+            + if rejoin { "&rejoin=1" } else { "" };
 
         /* We add some delay as the root server may get smashed */
         match ApiResponse::query(&target_url) {
@@ -809,6 +822,7 @@ impl ExporterFactory {
             connected_procs: Arc::new(AtomicUsize::new(0)),
             mpi_ranks: Arc::new(AtomicUsize::new(0)),
             job_mpi_ranks: Arc::new(Mutex::new(HashMap::new())),
+            last_parent_scrape: Arc::new(AtomicU64::new(0)),
         });
 
         let scrape_ref = ret.clone();

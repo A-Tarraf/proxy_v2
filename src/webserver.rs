@@ -554,7 +554,7 @@ impl Web {
             .any(|c| c.url != me && c.child.iter().any(|ch| ch == hostport))
     }
 
-    fn join_one(&self, to: &String, period: u64) -> Result<String, String> {
+    fn join_one(&self, to: &String, period: u64, rejoin: bool) -> Result<String, String> {
         if self.already_in_tree(to) {
             return Ok(format!(
                 "{} is already part of the proxy tree, not adding it again",
@@ -562,7 +562,7 @@ impl Web {
             ));
         }
 
-        ExporterFactory::add_scrape(self.factory.clone(), to, period)
+        ExporterFactory::add_scrape(self.factory.clone(), to, period, rejoin)
             .map_err(|e| format!("Failed to add {} for scraping : {}", to, e))?;
 
         /* Record the manual join in the pivot bookkeeping so later
@@ -599,7 +599,9 @@ impl Web {
             None => 1000,
         };
 
-        match self.join_one(&to, period) {
+        let rejoin = req.get_param("rejoin").is_some();
+
+        match self.join_one(&to, period, rejoin) {
             Ok(msg) => WebResponse::Success(msg),
             Err(e) => WebResponse::BadReq(e),
         }
@@ -635,7 +637,7 @@ impl Web {
         for (i, target) in targets.iter().enumerate() {
             let period = if i < periods.len() { periods[i] } else { 1000 };
 
-            if let Err(e) = self.join_one(&target.to_string(), period) {
+            if let Err(e) = self.join_one(&target.to_string(), period, false) {
                 return WebResponse::BadReq(e);
             }
         }
@@ -996,6 +998,9 @@ impl Web {
     }
 
     fn handle_job(&self, req: &Request) -> WebResponse {
+        self.factory
+            .last_parent_scrape
+            .store(proxy_common::unix_ts(), std::sync::atomic::Ordering::Relaxed);
         if let Some(jobid) = req.get_param("job") {
             match self.factory.profile_of(&jobid, true) {
                 Ok(p) => WebResponse::Native(Response::json(&p)),

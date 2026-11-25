@@ -14,6 +14,17 @@ use std::fmt::write;
 use std::sync::Arc;
 use std::vec;
 
+/// A child proxy that fails to answer is kept (and retried every
+/// PROXY_RETRY_MS) until it has been failing for PROXY_EVICT_MS. A child
+/// stalled by its file system for tens of seconds used to be evicted on
+/// the first timeout and never came back. Its cumulative counters are
+/// kept, so the next successful scrape delivers what it missed.
+pub(crate) const PROXY_EVICT_MS: u64 = 60_000;
+const PROXY_RETRY_MS: u64 = 5_000;
+/// Scrape timeout for a child proxy; the scraping loop (which also samples
+/// the local traces) waits this long on a child that does not answer
+const PROXY_TIMEOUT_MS: u64 = 2_000;
+
 use crate::systemmetrics::SystemMetrics;
 
 enum ScraperType {
@@ -54,6 +65,11 @@ pub struct ProxyScraper {
     factory: Option<Arc<ExporterFactory>>,
     period: u64,
     last_scrape: u64,
+    /// Time of the first failure of the current run of failed scrapes
+    failing_since: Option<u64>,
+    /// Child that joins again after an eviction: the old parent kept what
+    /// it counted so far, so its first scrape only sets the baseline
+    baseline_first: bool,
     ttype: ScraperType,
 }
 
@@ -121,6 +137,8 @@ impl ProxyScraper {
             factory: Some(factory),
             period,
             last_scrape: 0,
+            failing_since: None,
+            baseline_first: false,
             ttype,
         })
     }
@@ -135,6 +153,8 @@ impl ProxyScraper {
             factory: None,
             period: proxy_common::get_proxy_period(),
             last_scrape: 0,
+            failing_since: None,
+            baseline_first: false,
             ttype: ScraperType::Trace { exporter, trace },
         })
     }
@@ -150,6 +170,8 @@ impl ProxyScraper {
             factory: None,
             period: 10000,
             last_scrape: 0,
+            failing_since: None,
+            baseline_first: false,
             ttype: ScraperType::Ftio {
                 traces,
                 jobid: jobid.to_string(),
@@ -179,6 +201,18 @@ impl ProxyScraper {
         }
     }
 
+    pub(crate) fn set_baseline_first(&mut self) {
+        self.baseline_first = true;
+    }
+
+    /// True once a failing child proxy has been failing for PROXY_EVICT_MS
+    pub(crate) fn evictable(&self) -> bool {
+        match self.failing_since {
+            Some(since) => unix_ts() - since >= PROXY_EVICT_MS,
+            None => true,
+        }
+    }
+
     pub(crate) fn relax_tracked_jobs(&self) {
         if let Some(factory) = &self.factory {
             for desc in self.state.values().map(|p| p.desc.clone()).collect::<Vec<_>>() {
@@ -194,7 +228,7 @@ impl ProxyScraper {
 
         /* Bounded timeout: a hung peer must not stall the whole scraping loop */
         let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_millis(PROXY_TIMEOUT_MS))
             .build()?;
         let response = client.get(&self.target_url).send()?;
 
@@ -253,6 +287,10 @@ impl ProxyScraper {
                     /* New Job Register in Job List */
                     let _ = factory.resolve_job(&p.desc, false);
                     cur = p.to_owned();
+                    if self.baseline_first {
+                        self.state.insert(p.desc.jobid.to_string(), cur);
+                        continue;
+                    }
                 }
 
                 if let Some(exporter) = factory.resolve_by_id(&p.desc.jobid) {
@@ -276,6 +314,7 @@ impl ProxyScraper {
                 /* Now insert the non-substracted for next call state */
                 self.state.insert(p.desc.jobid.to_string(), cur);
             }
+            self.baseline_first = false;
         } else {
             return Err(ProxyErr::newboxed("Failed to make scraping request"));
         }
@@ -488,7 +527,7 @@ impl ProxyScraper {
     }
 
     pub(crate) fn scrape(&mut self) -> Result<(), Box<dyn Error>> {
-        if unix_ts() - self.last_scrape < self.period {
+        if unix_ts().saturating_sub(self.last_scrape) < self.period {
             /* Not to be scraped yet */
             return Ok(());
         }
@@ -497,7 +536,20 @@ impl ProxyScraper {
 
         match &self.ttype {
             ScraperType::Proxy => {
-                self.scrape_proxy()?;
+                if let Err(e) = self.scrape_proxy() {
+                    let now = unix_ts();
+                    self.failing_since.get_or_insert(now);
+                    /* Retry later instead of at every loop iteration */
+                    self.last_scrape = now + PROXY_RETRY_MS.saturating_sub(self.period);
+                    return Err(e);
+                }
+                if let Some(since) = self.failing_since.take() {
+                    log::warn!(
+                        "Proxy {} answers again after {} ms",
+                        self.target_url,
+                        unix_ts() - since
+                    );
+                }
             }
             ScraperType::Prometheus => {
                 self.scrape_prometheus()?;

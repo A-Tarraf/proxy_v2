@@ -299,3 +299,19 @@ proxy_events.log,root_prof/,logs/}`; local copies `/d/proxy_e2_data/e2_<tag>/`.
 - [ ] Optional later: port Slurm4DMR + DMR (OpenSSL 1.0.2j `-fpic`, Slurm 17.02 custom,
       git-master PMIx 7.0.0a1/PRRTE/OMPI, DLB; node line → 4×24 cores, no SMT; check
       inter-node ports 7002/7003/7009). DMR README: nested mode "not intended outside MN5".
+
+## 2026-11-25: fixes for the 32/64-node defects
+
+- Stall: trace files are written by a background thread (`trace.rs` `TRACE_WRITER`); sampling only
+  encodes the frame and queues it. Folding writes `<trace>.fold` and renames it. SIGTERM flushes
+  the queue (at most 20 s) before exit.
+- Eviction: a child proxy that does not answer is kept and retried every 5 s; it is evicted only
+  after 60 s of failures (`scrapper.rs` `PROXY_EVICT_MS`). Scrape timeout 5 s -> 2 s.
+- Rejoin: a child not scraped for 60 s + 3 periods joins the tree again (`main.rs` watchdog,
+  `join?...&rejoin=1`). The new parent takes its first scrape as baseline only, because the old
+  parent kept what it counted. Bytes written between the last good scrape and the rejoin are lost.
+  Still open: TBON repair re-attaches the evicted node's children under a replacement that counts
+  their full totals again (double count). Rare now that eviction needs 60 s of failures.
+- Local check (3 proxies, child frozen with SIGSTOP): 30 s freeze kept the child ("answers again
+  after 27784 ms"); 90 s freeze evicted it at 60 s, and it rejoined 65 s after its last scrape.
+- MN5 rerun pending: SSH to glogin1/2 refused (port 22) on 2026-11-25.

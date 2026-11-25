@@ -4,10 +4,12 @@ use std::{
     collections::HashMap,
     error::Error,
     fs::{remove_file, File, OpenOptions},
-    io::Seek,
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        mpsc::{channel, Sender},
+        Arc, Mutex, RwLock,
+    },
     thread,
     time::Duration,
 };
@@ -30,6 +32,73 @@ use crate::{
 
 use crate::proxy_common::derivate_time_serie;
 use crate::proxy_common::offset_time_serie;
+
+/// Trace files are written by one background thread so that sampling never
+/// waits on the file system: on GPFS a write or stat can block for tens of
+/// seconds while an application allocates a large file, which used to stop
+/// the proxy from sampling (and its parent from scraping it) for that long.
+/// The in-memory TraceData stays the source for live reads; the files only
+/// have to be complete at the end, which flush_trace_writer() ensures.
+enum TraceWrite {
+    /// Append already encoded frames to a file
+    Append(PathBuf, Vec<u8>),
+    /// Replace a file with already encoded frames (trace folding)
+    Replace(PathBuf, Vec<u8>),
+    /// Reply once every earlier write is done
+    Flush(Sender<()>),
+}
+
+fn trace_writer_loop(rx: std::sync::mpsc::Receiver<TraceWrite>) {
+    for op in rx {
+        let res = match op {
+            /* No create: TraceState::new creates the file, and a trace removed
+             * by TraceView::clear must not come back from queued writes */
+            TraceWrite::Append(path, data) => OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .and_then(|mut fd| fd.write_all(&data))
+                .map_err(|e| (path, e)),
+            TraceWrite::Replace(path, data) => {
+                /* Write aside then rename so a reader never sees a partial trace */
+                let mut tmp = path.clone().into_os_string();
+                tmp.push(".fold");
+                let tmp = PathBuf::from(tmp);
+                std::fs::write(&tmp, &data)
+                    .and_then(|_| std::fs::rename(&tmp, &path))
+                    .map_err(|e| (path, e))
+            }
+            TraceWrite::Flush(done) => {
+                let _ = done.send(());
+                Ok(())
+            }
+        };
+        if let Err((path, e)) = res {
+            log::error!("Failed to write trace {}: {}", path.to_string_lossy(), e);
+        }
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref TRACE_WRITER: Mutex<Sender<TraceWrite>> = {
+        let (tx, rx) = channel();
+        thread::spawn(move || trace_writer_loop(rx));
+        Mutex::new(tx)
+    };
+}
+
+fn queue_trace_write(op: TraceWrite) {
+    if TRACE_WRITER.lock().unwrap().send(op).is_err() {
+        log::error!("Trace writer thread is gone");
+    }
+}
+
+/// Wait until all queued trace writes reached the files, at most `timeout`.
+/// Returns false on timeout.
+pub(crate) fn flush_trace_writer(timeout: Duration) -> bool {
+    let (tx, rx) = channel();
+    queue_trace_write(TraceWrite::Flush(tx));
+    rx.recv_timeout(timeout).is_ok()
+}
 
 /// Marker segment of the virtual dewrapped-bandwidth metrics derived from
 /// `___size___`/`___time___` counter pairs.
@@ -590,46 +659,28 @@ impl TraceState {
         None
     }
 
-    fn do_write_frame(fd: &mut File, frame: &TraceFrame) -> Result<(), Box<dyn Error>> {
+    /// Append a frame as on disk: 8 bytes little-endian length, then the frame
+    fn encode_frame(out: &mut Vec<u8>, frame: &TraceFrame) -> Result<(), Box<dyn Error>> {
         let buff: Vec<u8> = serde_binary::to_vec(&frame, binary_stream::Endian::Little)?;
-
-        // First write length
-        let len: u64 = buff.len() as u64;
-        let len = len.to_le_bytes();
-
-        let endoff = fd.stream_position()?;
-        fd.write_all_at(&len, endoff)?;
-
-        // And then write buff
-        let endoff = fd.stream_position()?;
-        fd.write_at(&buff, endoff)?;
-
+        out.extend_from_slice(&(buff.len() as u64).to_le_bytes());
+        out.extend_from_slice(&buff);
         Ok(())
     }
 
-    fn write_frame(&mut self, frame: &TraceFrame) -> Result<(), Box<dyn Error>> {
-        let mut fd = self.open(false)?;
-
-        Self::do_write_frame(&mut fd, frame)?;
-
-        self.size = fd.metadata()?.len();
-
-        Ok(())
-    }
-
+    /// Queue frames for the trace file; self.size tracks the file size
     fn write_frames(&mut self, frames: &[TraceFrame]) -> Result<(), Box<dyn Error>> {
         if frames.is_empty() {
             return Ok(());
         }
 
-        let mut fd = self.open(false)?;
-
+        let mut data = Vec::new();
         for f in frames.iter() {
-            Self::do_write_frame(&mut fd, f)?;
+            Self::encode_frame(&mut data, f)?;
         }
 
         self.lastwrite = unix_ts() as f64 / 1000.0;
-        self.size = fd.metadata()?.len();
+        self.size += data.len() as u64;
+        queue_trace_write(TraceWrite::Append(self.path.clone(), data));
 
         Ok(())
     }
@@ -666,25 +717,14 @@ impl TraceState {
             })
             .collect();
 
-        /* Now rewrite it all */
-        remove_file(&self.path)?;
-
-        /* Just recreate the file */
-        let fd = self.open(true);
-        drop(fd);
-
-        /* Desc first */
-        self.write_frame(&desc)?;
-
-        /* Then all metadata */
-        for v in meta.iter() {
-            self.write_frame(v)?;
+        /* Now rewrite it all: desc first, then all metadata, and counters */
+        let mut data = Vec::new();
+        Self::encode_frame(&mut data, &desc)?;
+        for v in meta.iter().chain(newcounters.iter()) {
+            Self::encode_frame(&mut data, v)?;
         }
-
-        /* And counters */
-        for v in newcounters.iter() {
-            self.write_frame(v)?;
-        }
+        self.size = data.len() as u64;
+        queue_trace_write(TraceWrite::Replace(self.path.clone(), data));
 
         /* Update in memory state */
         self.trace_data.clear();
@@ -719,7 +759,7 @@ impl TraceState {
         let frame = TraceFrame::Counters { ts, counters };
 
         /* Add to file */
-        self.write_frame(&frame)?;
+        self.write_frames(std::slice::from_ref(&frame))?;
         /* Add to in-memory state */
         self.trace_data.push(frame);
 
@@ -759,7 +799,7 @@ impl TraceState {
             desc: job.clone(),
         };
 
-        let ret = TraceState {
+        let mut ret = TraceState {
             loaded: true, // Trace is new thus already loaded
             size: 0,
             max_size,
@@ -769,9 +809,9 @@ impl TraceState {
             trace_data: TraceData::empty(&desc),
         };
 
-        let mut fd = ret.open(true)?;
-
-        TraceState::do_write_frame(&mut fd, &desc)?;
+        /* Create the file now so that Trace::new sees it exists */
+        drop(ret.open(true)?);
+        ret.write_frames(std::slice::from_ref(&desc))?;
 
         Ok(ret)
     }
@@ -1491,6 +1531,7 @@ mod tests {
         {
             let _state = TraceState::new(&path, &job, 32 * 1024 * 1024).expect("new");
         }
+        assert!(flush_trace_writer(Duration::from_secs(5)));
         let mut fd = File::open(&path).expect("open");
         let off = TraceState::offset_of_last_frame_start(&mut fd).expect("offset");
         let _ = remove_file(&path);
@@ -1504,6 +1545,7 @@ mod tests {
         {
             let _state = TraceState::new(&path, &job, 32 * 1024 * 1024)
                 .expect("TraceState::new");
+            assert!(flush_trace_writer(Duration::from_secs(5)));
             // file must exist and be non-empty
             assert!(path.exists(), "trace file must exist after new()");
             assert!(
@@ -1519,6 +1561,33 @@ mod tests {
             result.is_ok(),
             "valid trace file must yield Ok offset: {result:?}"
         );
+    }
+
+    #[test]
+    fn queued_writes_and_fold_match_memory() {
+        let path = tmp_path("queued");
+        let job = make_job_desc();
+        /* Small cap so that some pushes fold the trace */
+        let mut state = TraceState::new(&path, &job, 2048).expect("new");
+        let mut folds = 0;
+        for i in 0..200 {
+            let c = CounterSnapshot {
+                name: "c".to_string(),
+                doc: String::new(),
+                ctype: CounterType::Counter { ts: 0, value: i as f64 },
+            };
+            if state.push(vec![c]).expect("push") {
+                folds += 1;
+            }
+        }
+        assert!(flush_trace_writer(Duration::from_secs(5)));
+        let on_disk = state.read_all().expect("read_all");
+        let len = std::fs::metadata(&path).expect("meta").len();
+        let _ = remove_file(&path);
+        assert!(folds > 0, "the cap must have folded the trace");
+        assert_eq!(len, state.size, "tracked size must match the file");
+        /* desc + in-memory frames (metadata and counters) */
+        assert_eq!(on_disk.len(), 1 + state.trace_data.frames.len());
     }
 
     // ── dewrap_bandwidth ─────────────────────────────────────────────────────
