@@ -62,10 +62,10 @@ echo "$OUT"
 JOBID=$(echo "$OUT" | grep -oE '[0-9]+$' | tail -1)
 echo "JOBID=$JOBID"
 [ -n "$JOBID" ] || { echo "FATAL: no job id"; exit 1; }
-trap 'echo "=== stopping instance $JOBID ==="; slurm4dmr stop "$JOBID"' EXIT
+trap 'echo "=== stopping instance $JOBID ==="; slurm4dmr stop "$JOBID"; scancel "$JOBID" 2>/dev/null' EXIT
 
 ST=""
-for i in $(seq 1 4320); do # up to 6 h in the queue
+for i in $(seq 1 51840); do # up to 72 h in the queue (l0003258 is over its grant)
 	ST=$(squeue -j "$JOBID" -h -o %T 2>/dev/null)
 	[ "$ST" = RUNNING ] && break
 	[ -z "$ST" ] && { echo "FATAL: $JOBID left the queue"; exit 1; }
