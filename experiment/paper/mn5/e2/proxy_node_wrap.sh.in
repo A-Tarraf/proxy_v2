@@ -1,0 +1,83 @@
+#!/bin/bash
+# Per-rank launcher for E2 (generated from proxy_node_wrap.sh.in by submit_e2.sh).
+#
+# DMR v3 relaunches every new generation with the saved argv and no
+# environment. Because we `exec -a "$0"`, the app's argv[0] is this script,
+# so every rank of every generation comes through here. On the way it makes
+# sure the node has a proxy_v2 BEFORE the app loads the exporter (the proxy
+# client connects once, in a load-time constructor), and leaves a watcher
+# that SIGTERMs the proxy (graceful /leave) once no rank on the node is alive.
+
+RUNDIR=@RUNDIR@
+APP=@APP@
+PROXY=@PROXY_BIN@
+EXPORTER=@EXPORTER@
+ROOT_URL_DIR=@ROOT_URL_DIR@
+STATE=/dev/shm/proxy_e2_@RUNTAG@
+SOCK=$STATE/proxy.sock
+GRACE=@GRACE@
+EVENTS=$RUNDIR/proxy_events.log
+
+mkdir -p "$STATE/pids"
+: > "$STATE/pids/$$" # $$ survives the exec below: it is the rank's pid
+
+proxy_alive() {
+	[ -f "$STATE/proxy.pid" ] && kill -0 "$(cat "$STATE/proxy.pid")" 2>/dev/null
+}
+
+watch_node() {
+	# Detached: stops the proxy after GRACE s with no live rank on this node.
+	local idle=0 f alive
+	while sleep 1; do
+		alive=0
+		for f in "$STATE"/pids/*; do
+			[ -e "$f" ] || continue
+			if kill -0 "${f##*/}" 2>/dev/null; then alive=1; else rm -f "$f"; fi
+		done
+		if [ $alive = 1 ]; then idle=0; continue; fi
+		idle=$((idle + 1))
+		[ $idle -lt $GRACE ] && continue
+		(
+			flock 9
+			# A rank may have registered since the scan: re-check under the lock.
+			for f in "$STATE"/pids/*; do
+				[ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && exit 1
+			done
+			kill -TERM "$(cat "$STATE/proxy.pid")" 2>/dev/null
+			rm -f "$STATE/proxy.pid" "$STATE/watcher.pid"
+			echo "$(date +%s.%N) $(hostname) PROXY_STOP" >> "$EVENTS"
+		) 9>"$STATE/lock" && exit 0
+		idle=0
+	done
+}
+
+# Daemons started under the lock get `9>&-`: an inherited fd 9 would hold the
+# node lock for their whole lifetime.
+(
+	flock 9
+	if ! proxy_alive; then
+		setsid "$PROXY" -u "$SOCK" -t "$STATE/prof" -S @SCRAPE_MS@ -p @PORT@ \
+			--auto-root --root-url-dir "$ROOT_URL_DIR" --no-ftio \
+			< /dev/null >> "$RUNDIR/logs/proxy_$(hostname).log" 2>&1 9>&- &
+		echo $! > "$STATE/proxy.pid"
+		for i in $(seq 1 300); do [ -S "$SOCK" ] && break; sleep 0.1; done
+		echo "$(date +%s.%N) $(hostname) PROXY_START sock=$([ -S "$SOCK" ] && echo ok || echo MISSING)" >> "$EVENTS"
+	fi
+	if ! { [ -f "$STATE/watcher.pid" ] && kill -0 "$(cat "$STATE/watcher.pid")" 2>/dev/null; }; then
+		setsid bash -c "$(declare -f watch_node); STATE='$STATE' GRACE='$GRACE' EVENTS='$EVENTS' watch_node" \
+			< /dev/null > /dev/null 2>&1 9>&- &
+		echo $! > "$STATE/watcher.pid"
+	fi
+) 9>"$STATE/lock"
+
+cd "$RUNDIR" || exit 1 # HACC's restart file is relative; relaunches may start elsewhere
+export LD_PRELOAD=$EXPORTER
+export PROXY_PATH=$SOCK
+# The client appends -$SLURM_STEP_ID to the job id. Only ranks on nodes whose
+# PRRTE daemon came from an srun step have it, which split one run into two jobs.
+unset SLURM_STEP_ID
+export PROXY_JOB_ID=@PROXY_JOB_ID@ # one job across all generations
+export PROXY_PERIOD=@PUSH_MS@
+export HACC_RUNS=@HACC_RUNS@
+export HACC_COMPUTE_S=@HACC_COMPUTE_S@
+exec -a "$0" "$APP" "$@"
