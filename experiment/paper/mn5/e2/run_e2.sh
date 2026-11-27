@@ -52,7 +52,7 @@ module load slurm4dmr
 export SDV3_STARTUP_TIMEOUT=300
 
 echo "=== starting nested instance ==="
-OUT=$(slurm4dmr start -N "$OUTER_N" -A bsc98 -q ${QOS:-gp_debug} -t 00:45:00 -J "e2proxy_$TAG" 2>&1)
+OUT=$(slurm4dmr start -N "$OUTER_N" -A bsc98 -q ${QOS:-gp_debug} -t ${TLIMIT:-00:45:00} -J "e2proxy_$TAG" 2>&1)
 echo "$OUT"
 JOBID=$(echo "$OUT" | grep -oE '[0-9]+$' | tail -1)
 echo "JOBID=$JOBID"
