@@ -1,0 +1,20 @@
+# F: LAMMPS Lennard-Jones melt with periodic I/O (text dumps, one file per rank, and per-rank
+# binary restart files). Variables from the command line: L (box in fcc cells, 4*L^3 atoms),
+# STEPS, DUMPN, RESTN, IO (output directory).
+units           lj
+atom_style      atomic
+lattice         fcc 0.8442
+region          box block 0 ${L} 0 ${L} 0 ${L}
+create_box      1 box
+create_atoms    1 box
+mass            1 1.0
+velocity        all create 1.44 87287 loop geom
+pair_style      lj/cut 2.5
+pair_coeff      1 1 1.0 1.0 2.5
+neighbor        0.3 bin
+neigh_modify    delay 0 every 20 check no
+fix             1 all nve
+thermo          ${DUMPN}
+dump            1 all custom ${DUMPN} ${IO}/dump.*.% id type x y z vx vy vz
+restart         ${RESTN} ${IO}/restart.*.%
+run             ${STEPS}
