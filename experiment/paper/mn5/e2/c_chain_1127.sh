@@ -3,10 +3,12 @@
 # 5 repetitions each, interleaved over the sizes so a cut-short chain still has every size.
 # HACC's checkpoint files (RUNDIR/io, ~0.7 TB at 64 nodes) are removed after each run; traces and logs stay.
 # Before each run, waits while the bsc98 fileset (shared, 10.7 TB quota) is above 8.5 TB.
+# Usage: c_chain_1127.sh [SIZES] [FIRST_REP]  (default "32 16 8" 1); one chain per size can run side by side.
 ulimit -c 0
 E2=/gpfs/scratch/bsc98/bsc551265/proxy_paper/e2
+SIZES=${1:-32 16 8}; FIRST=${2:-1}
 used_tb() { bash -lc bsc_quota 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$1=="gpfs_scratch" {print ($4=="TB") ? $3 : ($4=="GB") ? $3/1024 : 99; exit}'; }
-for REP in 1 2 3 4 5; do for MIN in 32 16 8; do
+for REP in $(seq $FIRST 5); do for MIN in $SIZES; do
 	TAG=c1127_n${MIN}_r$REP
 	QOS=gp_bsccs; TL=00:45:00
 	[ "$MIN" -le 8 ] && QOS=gp_debug # 17 nodes; gp_debug allows 32

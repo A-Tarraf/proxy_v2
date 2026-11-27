@@ -1,11 +1,12 @@
 #!/bin/bash
 # C on Lichtenberg: MIN -> 2*MIN -> MIN for every MIN in SIZES, REPS repetitions, interleaved over the sizes
 # so a cut-short chain still has every size. Deletes each run's HACC checkpoints after it.
-# Usage: c_chain_lc.sh "SIZES" REPS TAGBASE   e.g. c_chain_lc.sh "16 8" 5 lc_c1127 -> lc_c1127_n16_r1, ...
+# Usage: c_chain_lc.sh "SIZES" REPS TAGBASE [FIRST_REP]   e.g. c_chain_lc.sh "16 8" 5 lc_c1127 -> lc_c1127_n16_r1, ...
+# Chains for different sizes can run side by side (each nested instance has its own ports and state dir).
 ulimit -c 0
 E2=/work/projects/project02528/proxy_paper/e2
-SIZES=$1; REPS=$2; BASE=$3
-for REP in $(seq 1 $REPS); do for MIN in $SIZES; do
+SIZES=$1; REPS=$2; BASE=$3; FIRST=${4:-1}
+for REP in $(seq $FIRST $REPS); do for MIN in $SIZES; do
 	TAG=${BASE}_n${MIN}_r$REP
 	TL=00:45:00
 	[ "$MIN" -ge 16 ] && TL=01:00:00
