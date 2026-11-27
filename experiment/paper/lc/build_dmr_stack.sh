@@ -51,8 +51,10 @@ if stage prrte; then
 	# Slurm support stays on (the flake turns it off for its Docker tests): DMR grows a DVM through Slurm.
 	# No --with-libevent=/usr / --with-hwloc=/usr: they put -L/usr/lib64 first and prted then links
 	# the system libpmix.so.2.2.33 instead of ours.
+	# --with-jansson (default off): without it the Slurm elastic extensions build as stubs and every
+	# DMR expand is rejected with PMIX_ERR_NOT_AVAILABLE. Bare, so no -L/usr/lib64 is added.
 	make distclean > /dev/null 2>&1 || true
-	./configure --prefix=$PFX --disable-debug --with-pmix=$PFX --without-pbs --disable-sphinx > ../prrte_conf.log 2>&1
+	./configure --prefix=$PFX --disable-debug --with-pmix=$PFX --with-jansson --without-pbs --disable-sphinx > ../prrte_conf.log 2>&1
 	make -j$J > ../prrte_make.log 2>&1
 	make install > /dev/null; done_ prrte
 fi
