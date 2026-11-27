@@ -57,7 +57,7 @@ export SDV3_STARTUP_TIMEOUT=300
 
 echo "=== starting nested instance ==="
 # Site filter: -n and --mem-per-cpu are required; slurm4dmr adds the controller node (+1)
-OUT=$(slurm4dmr start -N "$OUTER_N" -n $((96 * (OUTER_N + 1))) --mem-per-cpu=3800 -C i01 -A ${ACCOUNT:-l0003258} -t 00:45:00 -J "e2proxy_$TAG" 2>&1)
+OUT=$(slurm4dmr start -N "$OUTER_N" -n $((96 * (OUTER_N + 1))) --mem-per-cpu=3800 -C i01 -A ${ACCOUNT:-l0003258} -t ${TLIMIT:-00:45:00} -J "e2proxy_$TAG" 2>&1)
 echo "$OUT"
 JOBID=$(echo "$OUT" | grep -oE '[0-9]+$' | tail -1)
 echo "JOBID=$JOBID"
